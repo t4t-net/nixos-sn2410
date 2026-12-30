@@ -9,6 +9,7 @@ NixOS hardware support module for Mellanox / NVIDIA SN2410 Spectrum switches.
 - **Port naming**: Adds a udev rule naming `mlxsw_spectrum*` front-panel ports `sw$attr{phys_port_name}` (`swp1`, `swp2`, ...).
 - **Serial console**: Configures `console=ttyS0,115200` on the kernel cmdline and enables GRUB serial I/O on `ttyS0` when `boot.loader.grub.enable` is true.
 - **CPU trap policer**: Raises `devlink` trap policer 14 on `pci/0000:03:00.0` (default `131072` pps rate / `32768` burst, configurable via `hardware.mellanox.sn2410.cpuTrapPolicer`) so switch-port traffic destined to the host CPU can saturate 1 GbE without exposing the CPU to multi-Mpps floods.
+- **Recommended `mlxsw` sysctls**: Applies the standard Spectrum L3 switch/routing sysctls (forwarding, multipath hash/neigh, linkdown route handling, `ip_forward_update_priority = 0`, `rp_filter = 0`, neighbor GC thresholds) via `lib.mkDefault`, toggleable with `hardware.mellanox.sn2410.recommendedSysctls.enable`.
 
 ## Usage
 
