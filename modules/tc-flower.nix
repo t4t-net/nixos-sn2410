@@ -382,7 +382,7 @@ let
       cur=$(tc qdisc show dev ${lib.escapeShellArg iface} clsact 2>/dev/null || true)
       if ! { ${checks}; }; then
         tc qdisc del dev ${lib.escapeShellArg iface} clsact 2>/dev/null || true
-        tc qdisc add dev ${lib.escapeShellArg iface} clsact ${args}
+        tc qdisc add dev ${lib.escapeShellArg iface} ${args} clsact
       fi
     ''
   ) ifaceBlocks;
