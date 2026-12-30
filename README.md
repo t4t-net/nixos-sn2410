@@ -40,6 +40,7 @@ When imported as a NixOS module, `mlx-modules` is built against your host's `con
 ```nix
 networking.tcFlower = {
   enable = true;
+  metrics.enable = true;
   blocks.uplink = {
     id = 22;
     direction = "ingress";
@@ -47,12 +48,14 @@ networking.tcFlower = {
     rules = [
       # drop inbound node_exporter probes at wire speed
       {
+        name = "drop-node-exporter";
         protocol = "ip";
         match = { ipProto = "tcp"; dstPort = 9100; };
         action = "drop";
       }
       # police inbound ICMPv4
       {
+        name = "police-icmpv4";
         protocol = "ip";
         match.ipProto = "icmp";
         action.police = { rate = "10mbit"; burst = "256k"; };

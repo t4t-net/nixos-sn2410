@@ -149,6 +149,11 @@ let
 
   ruleSubmodule = lib.types.submodule {
     options = {
+      name = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional human-readable rule label for Prometheus metrics.";
+      };
       protocol = lib.mkOption {
         type = lib.types.str;
         default = "ip";
@@ -401,6 +406,129 @@ let
       if flushBlockLines != [ ] then flushBlockLines else [ ":" ]
     );
   };
+
+  ruleMeta = lib.mapAttrs' (
+    blockName: block:
+    lib.nameValuePair (toString block.id) {
+      name = blockName;
+      rules = builtins.listToAttrs (
+        lib.imap0 (
+          idx: rule:
+          let
+            pref = if rule.pref != null then rule.pref else 100 + idx * 10;
+          in
+          {
+            name = toString pref;
+            value = {
+              name = if rule.name != null then rule.name else "pref-${toString pref}";
+            };
+          }
+        ) block.rules
+      );
+    }
+  ) cfg.blocks;
+
+  ruleMetaFile = pkgs.writeText "tc-flower-meta.json" (builtins.toJSON ruleMeta);
+
+  metricsScript = pkgs.writers.writePython3 "tc-flower-metrics" { flakeIgnore = [ "E501" ]; } ''
+    import json
+    import os
+    import pathlib
+    import subprocess
+
+    META_PATH = pathlib.Path(${builtins.toJSON "${ruleMetaFile}"})
+    OUT_DIR = pathlib.Path(${builtins.toJSON cfg.metrics.textfileDir})
+    OUT_PATH = OUT_DIR / "tc-flower.prom"
+    TC_BIN = ${builtins.toJSON "${pkgs.iproute2}/bin/tc"}
+
+
+    def esc(val):
+        return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+    def fmt_labels(labels):
+        return ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
+
+
+    def main():
+        meta = json.loads(META_PATH.read_text())
+        packets_lines = []
+        bytes_lines = []
+        drops_lines = []
+        overlimits_lines = []
+        in_hw_lines = []
+
+        for block_id, bmeta in sorted(meta.items(), key=lambda kv: int(kv[0])):
+            proc = subprocess.run(
+                [TC_BIN, "-j", "-s", "filter", "show", "block", block_id],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                continue
+            entries = json.loads(proc.stdout)
+            for entry in entries:
+                opts = entry.get("options") or {}
+                if "handle" not in opts:
+                    continue
+                pref = str(entry.get("pref", ""))
+                proto = str(entry.get("protocol", ""))
+                rmeta = bmeta["rules"].get(pref, {})
+                rule_name = rmeta.get("name", f"pref-{pref}")
+                in_hw = 1 if opts.get("in_hw") else 0
+
+                actions = opts.get("actions") or []
+                stats = actions[0].get("stats", {}) if actions else {}
+                pkts = int(stats.get("packets", 0))
+                byt = int(stats.get("bytes", 0))
+                drops = int(stats.get("drops", 0))
+                overlimits = int(stats.get("overlimits", 0))
+
+                lbl = fmt_labels(
+                    {
+                        "block": bmeta["name"],
+                        "block_id": block_id,
+                        "pref": pref,
+                        "protocol": proto,
+                        "rule": rule_name,
+                    }
+                )
+                packets_lines.append(f"tc_flower_rule_packets_total{{{lbl}}} {pkts}")
+                bytes_lines.append(f"tc_flower_rule_bytes_total{{{lbl}}} {byt}")
+                drops_lines.append(f"tc_flower_rule_drops_total{{{lbl}}} {drops}")
+                overlimits_lines.append(
+                    f"tc_flower_rule_overlimits_total{{{lbl}}} {overlimits}"
+                )
+                in_hw_lines.append(f"tc_flower_rule_in_hw{{{lbl}}} {in_hw}")
+
+        out = [
+            "# HELP tc_flower_rule_packets_total Packets matched by tc flower rule.",
+            "# TYPE tc_flower_rule_packets_total counter",
+            *packets_lines,
+            "# HELP tc_flower_rule_bytes_total Bytes matched by tc flower rule.",
+            "# TYPE tc_flower_rule_bytes_total counter",
+            *bytes_lines,
+            "# HELP tc_flower_rule_drops_total Packets dropped by tc flower rule.",
+            "# TYPE tc_flower_rule_drops_total counter",
+            *drops_lines,
+            "# HELP tc_flower_rule_overlimits_total Packets exceeding tc flower policer limit.",
+            "# TYPE tc_flower_rule_overlimits_total counter",
+            *overlimits_lines,
+            "# HELP tc_flower_rule_in_hw Whether the tc flower rule is offloaded to hardware (1 or 0).",
+            "# TYPE tc_flower_rule_in_hw gauge",
+            *in_hw_lines,
+            "",
+        ]
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = OUT_PATH.with_suffix(".prom.tmp")
+        tmp.write_text("\n".join(out))
+        os.replace(tmp, OUT_PATH)
+
+
+    if __name__ == "__main__":
+        main()
+  '';
 in
 {
   options.networking.tcFlower = {
@@ -410,6 +538,22 @@ in
       type = lib.types.attrsOf blockSubmodule;
       default = { };
       description = "Shared TC flower blocks and their ordered rules.";
+    };
+
+    metrics = {
+      enable = lib.mkEnableOption "Prometheus textfile exporter for tc flower block counters";
+
+      textfileDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/prometheus-node-exporter-text-files";
+        description = "Directory scraped by node_exporter's textfile collector.";
+      };
+
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "15s";
+        description = "Systemd timer interval for updating tc-flower.prom.";
+      };
     };
   };
 
@@ -446,6 +590,26 @@ in
         RemainAfterExit = true;
         ExecStart = "${applyScript}/bin/tc-flower-apply";
         ExecStop = "${stopScript}/bin/tc-flower-stop";
+      };
+    };
+
+    systemd.services.tc-flower-metrics = lib.mkIf cfg.metrics.enable {
+      description = "Export tc flower hardware rule counters for Prometheus node_exporter";
+      after = [ "tc-flower.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${metricsScript}";
+      };
+    };
+
+    systemd.timers.tc-flower-metrics = lib.mkIf cfg.metrics.enable {
+      description = "Periodically export tc flower hardware rule counters";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "15s";
+        OnUnitActiveSec = cfg.metrics.interval;
+        AccuracySec = "1s";
+        Unit = "tc-flower-metrics.service";
       };
     };
   };
