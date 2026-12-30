@@ -35,6 +35,7 @@ in
   config = {
     boot.initrd.availableKernelModules = [
       "ahci"
+      "ehci_pci"
       "xhci_pci"
       "megaraid_sas"
       "usbhid"
@@ -48,6 +49,10 @@ in
       "mlxfw"
     ];
 
+    # mlx-platform instantiates i2c-mux-reg for the CPLD I2C muxes, which unblocks
+    # mlxreg-hotplug — but mlx-platform hardcodes legacy IRQ 17 which is unmapped on
+    # the IOAPIC under UEFI (request_irq fails with -EINVAL). Blacklisting i2c_mux_reg
+    # avoids 16 unused muxed I2C buses and keeps hwmon numbering stable for fancontrol.
     boot.blacklistedKernelModules = [
       "i2c_mux_reg"
     ];
@@ -72,6 +77,7 @@ in
     '';
 
     hardware.enableAllFirmware = lib.mkDefault true;
+    hardware.cpu.intel.updateMicrocode = lib.mkDefault true;
 
     hardware.fancontrol.enable = lib.mkDefault true;
     hardware.fancontrol.config = lib.mkDefault ''
