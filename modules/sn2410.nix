@@ -8,6 +8,10 @@ let
   cfg = config.hardware.mellanox.sn2410;
 in
 {
+  imports = [
+    ./tc-flower.nix
+  ];
+
   options.hardware.mellanox.sn2410.cpuTrapPolicer = {
     enable = lib.mkOption {
       type = lib.types.bool;

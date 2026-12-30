@@ -14,6 +14,7 @@
     {
       nixosModules = {
         sn2410 = import ./modules/sn2410.nix;
+        tc-flower = import ./modules/tc-flower.nix;
         default = self.nixosModules.sn2410;
       };
 
