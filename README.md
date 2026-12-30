@@ -1,0 +1,39 @@
+# nixos-sn2410
+
+NixOS hardware support module for Mellanox / NVIDIA SN2410 Spectrum switches.
+
+## What it does
+
+- **Out-of-tree Mellanox platform modules (`mlx-modules`)**: Stock NixOS kernels already include `mlxsw_spectrum`, `mlxfw`, `i2c-mlxcpld`, and `regmap`, but leave `CONFIG_MELLANOX_PLATFORM` disabled. Since `CONFIG_MELLANOX_PLATFORM` is only a Kconfig menu bool that adds no kernel code itself, `mlx-modules` extracts the 8 standalone `.c` drivers gated behind it (`mlx-platform`, `mlxreg-dpu`, `mlxreg-hotplug`, `mlxreg-io`, `mlxreg-lc`, `nvsw-sn2201`, `mlxreg-fan`, `mlx_wdt`) directly from `kernel.src` and builds them via `boot.extraModulePackages`. This keeps your switch on the cached stock NixOS kernel (and cached ZFS) instead of compiling a full custom kernel on every bump.
+- **Hardware quirks**: Blacklists `i2c_mux_reg`, loads `mlxfw` and `kvm-intel`, enables firmware, and sets up `fancontrol` against `mlxsw` (`pwm1`).
+- **Port naming**: Adds a udev rule naming `mlxsw_spectrum*` front-panel ports `sw$attr{phys_port_name}` (`swp1`, `swp2`, ...).
+- **Serial console**: Configures `console=ttyS0,115200` on the kernel cmdline and enables GRUB serial I/O on `ttyS0` when `boot.loader.grub.enable` is true.
+
+## Usage
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixos-sn2410.url = "github:t4t-net/nixos-sn2410";
+  };
+
+  outputs = { nixpkgs, nixos-sn2410, ... }: {
+    nixosConfigurations.my-switch = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        nixos-sn2410.nixosModules.default
+        ./configuration.nix
+      ];
+    };
+  };
+}
+```
+
+When imported as a NixOS module, `mlx-modules` is built against your host's `config.boot.kernelPackages` automatically (no overlay required).
+
+## SN2410 Serial Shortcuts
+
+- `Esc` + `R`, `Esc` + `r`, `Esc` + `R`: Reset button
+- `Ctrl+a`, `Ctrl+b`: SysRq
+- `Ctrl+b`: Enter BIOS
