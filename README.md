@@ -4,13 +4,13 @@ NixOS hardware support module for Mellanox / NVIDIA SN2410 Spectrum switches.
 
 ## What it does
 
-- **Out-of-tree Mellanox platform modules (`mlx-modules`)**: Stock NixOS kernels already include `mlxsw_spectrum`, `mlxfw`, `i2c-mlxcpld`, and `regmap`, but leave `CONFIG_MELLANOX_PLATFORM` disabled. Since `CONFIG_MELLANOX_PLATFORM` is only a Kconfig menu bool that adds no kernel code itself, `mlx-modules` extracts the 8 standalone `.c` drivers gated behind it (`mlx-platform`, `mlxreg-dpu`, `mlxreg-hotplug`, `mlxreg-io`, `mlxreg-lc`, `nvsw-sn2201`, `mlxreg-fan`, `mlx_wdt`) directly from `kernel.src` and builds them via `boot.extraModulePackages`. This keeps your switch on the cached stock NixOS kernel (and cached ZFS) instead of compiling a full custom kernel on every bump.
-- **Hardware quirks**: Blacklists `i2c_mux_reg`, loads `mlxfw` and `kvm-intel`, enables firmware, and sets up `fancontrol` against `mlxsw` (`pwm1`).
-- **Port naming**: Adds a udev rule naming `mlxsw_spectrum*` front-panel ports `sw$attr{phys_port_name}` (`swp1`, `swp2`, ...).
+- **Out-of-tree Mellanox platform modules (`mlx-modules`)**: Stock NixOS kernels already include `mlxsw_spectrum`, `mlxfw`, `i2c-mlxcpld`, and `regmap`, but leave `CONFIG_MELLANOX_PLATFORM` disabled. Since `CONFIG_MELLANOX_PLATFORM` is only a Kconfig menu bool that adds no kernel code itself, `mlx-modules` extracts the 5 standalone SN2410 `.c` drivers gated behind it (`mlx-platform`, `mlxreg-hotplug`, `mlxreg-io`, `mlxreg-fan`, `mlx_wdt`) directly from `kernel.src` and builds them via `boot.extraModulePackages` (additional drivers can be added via `extraDrivers`). This keeps your switch on the cached stock NixOS kernel (and cached ZFS) instead of compiling a full custom kernel on every bump.
+- **Hardware quirks & dynamic fancontrol**: Blacklists `i2c_mux_reg`, loads `mlxfw`, enables firmware and Intel microcode, and runs `sn2410-fancontrol` against the dynamically discovered `mlxsw` hwmon device (configurable via `hardware.mellanox.sn2410.fancontrol`) so kernel bumps that shift `hwmonN` numbering do not break fan control.
+- **Port naming**: Sets `net.ifnames=0` and `biosdevname=0` and adds a udev rule naming `mlxsw_spectrum*` front-panel ports `sw$attr{phys_port_name}` (`swp1`, `swp2`, ...).
 - **Serial console**: Configures `console=ttyS0,115200` on the kernel cmdline and enables GRUB serial I/O on `ttyS0` when `boot.loader.grub.enable` is true.
-- **CPU trap policer**: Raises `devlink` trap policer 14 on `pci/0000:03:00.0` (default `131072` pps rate / `32768` burst, configurable via `hardware.mellanox.sn2410.cpuTrapPolicer`) so switch-port traffic destined to the host CPU can saturate 1 GbE without exposing the CPU to multi-Mpps floods.
+- **CPU trap policer**: Auto-detects the `mlxsw_spectrum` devlink device (overridable via `hardware.mellanox.sn2410.cpuTrapPolicer.device`) and raises `devlink` trap policer 14 (default `131072` pps rate / `32768` burst) so switch-port traffic destined to the host CPU can saturate 1 GbE without exposing the CPU to multi-Mpps floods.
 - **Recommended `mlxsw` sysctls**: Applies the standard Spectrum L3 switch/routing sysctls (forwarding, multipath hash/neigh, linkdown route handling, `ip_forward_update_priority = 0`, `rp_filter = 0`, neighbor GC thresholds) via `lib.mkDefault`, toggleable with `hardware.mellanox.sn2410.recommendedSysctls.enable`.
-- **Declarative `tc flower` hardware offload (`networking.tcFlower`)**: Optional module (also exported standalone as `nixosModules.tc-flower`) for shared `clsact` ingress/egress blocks and typed `tc flower` rules applied via `tc -batch`, with `skip_sw` enabled by default so rules that cannot offload to TCAM fail loudly.
+- **Declarative `tc flower` hardware offload (`networking.tcFlower`)**: Optional module (also exported standalone as `nixosModules.tc-flower`) for shared `clsact` ingress/egress blocks and typed `tc flower` rules reconciled hitlessly per block via `tc-flower-ctl`, with `skip_sw` enabled by default so rules that cannot offload to TCAM fail loudly, and a persistent Prometheus exporter supporting both `http` (`/metrics`) and `textfile` modes.
 
 ## Usage
 
@@ -40,7 +40,12 @@ When imported as a NixOS module, `mlx-modules` is built against your host's `con
 ```nix
 networking.tcFlower = {
   enable = true;
-  metrics.enable = true;
+  metrics = {
+    enable = true;
+    # "textfile" (default, persistent daemon writing tc-flower.prom for node_exporter)
+    # or "http" (unprivileged /metrics endpoint on 127.0.0.1:9942)
+    mode = "http";
+  };
   blocks.uplink = {
     id = 22;
     direction = "ingress";
@@ -64,6 +69,19 @@ networking.tcFlower = {
   };
 };
 ```
+
+On `nixos-rebuild switch`, `tc-flower.service` reloads in place (`reloadIfChanged = true`) and diffs per block without flushing untouched rules, preserving hardware counters and avoiding fail-open windows.
+
+Prometheus metrics include `tc_flower_scrape_success`, `tc_flower_block_scrape_success`, `tc_flower_scrape_timestamp_seconds`, `tc_flower_rule_info` (carrying `pref`), and per-rule `packets_total`, `bytes_total`, `drops_total`, `overlimits_total`, and `in_hw` keyed by `(block, block_id, chain, protocol, rule)`. Set `networking.tcFlower.metrics.includePrefLabel = true` if existing dashboards expect `pref` on counter series.
+
+## Checks
+
+Run `nix flake check -L` to execute:
+
+- `tc-flower-ctl` Python unit tests
+- `mlx-modules` builds against both `linuxPackages` and `linuxPackages_latest`
+- NixOS module evaluation checks for `sn2410` (including shellcheck on helper scripts) and `tc-flower`
+- Eval-time assertion checks for invalid `tcFlower` configs
 
 ## SN2410 Serial Shortcuts
 

@@ -10,9 +10,9 @@ let
   matchSubmodule = lib.types.submodule {
     options = {
       vlanId = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.unsigned;
+        type = lib.types.nullOr (lib.types.ints.between 0 4095);
         default = null;
-        description = "802.1Q VLAN ID (`vlan_id`).";
+        description = "802.1Q VLAN ID (`vlan_id`, 0-4095).";
       };
       vlanEthtype = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -84,7 +84,7 @@ let
               conformExceed = lib.mkOption {
                 type = lib.types.str;
                 default = "drop/ok";
-                description = "Action on exceed/conform (`conform-exceed`, e.g. `drop/ok`).";
+                description = "Action on exceed/conform (`conform-exceed`, e.g. `drop/ok` or `drop/pipe`).";
               };
             };
           }
@@ -152,7 +152,7 @@ let
       name = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional human-readable rule label for Prometheus metrics.";
+        description = "Optional human-readable rule label for Prometheus metrics (must be unique per block and chain).";
       };
       protocol = lib.mkOption {
         type = lib.types.str;
@@ -167,7 +167,7 @@ let
       chain = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.unsigned;
         default = null;
-        description = "Optional TC chain number.";
+        description = "Optional TC chain number (defaults to chain 0).";
       };
       skipSw = lib.mkOption {
         type = lib.types.bool;
@@ -308,10 +308,12 @@ let
         (lib.optionals (a.extra != [ ]) ([ "action" ] ++ a.extra))
       ];
 
-  renderRule =
+  compileRule =
     blockId: idx: rule:
     let
       pref = if rule.pref != null then rule.pref else 100 + idx * 10;
+      chain = if rule.chain != null then rule.chain else 0;
+      name = if rule.name != null then rule.name else "pref-${toString pref}";
       tokens = lib.concatLists [
         [
           "filter"
@@ -322,24 +324,33 @@ let
           rule.protocol
           "pref"
           (toString pref)
-        ]
-        (lib.optionals (rule.chain != null) [
           "chain"
-          (toString rule.chain)
-        ])
-        [ "flower" ]
+          (toString chain)
+          "handle"
+          "0x1"
+          "flower"
+        ]
         (lib.optional rule.skipSw "skip_sw")
         (lib.optional rule.skipHw "skip_hw")
         (renderMatch rule.match)
         (renderAction rule.action)
       ];
     in
-    lib.concatStringsSep " " tokens;
+    {
+      inherit
+        chain
+        pref
+        name
+        tokens
+        ;
+      handle = 1;
+      protocol = rule.protocol;
+    };
 
   blockList = lib.attrValues cfg.blocks;
   blockIds = map (b: b.id) blockList;
 
-  # Group per-interface ingress/egress block IDs so an interface can bind both on one clsact qdisc
+  # Group per-interface ingress/egress block IDs so an interface can bind both on one clsact qdisc.
   allInterfaces = lib.unique (lib.concatMap (b: b.interfaces) blockList);
   ifaceBlocks = lib.genAttrs allInterfaces (
     iface:
@@ -359,180 +370,70 @@ let
     }
   );
 
-  batchContent = lib.concatStringsSep "\n" (
-    lib.concatMap (b: lib.imap0 (idx: rule: renderRule b.id idx rule) b.rules) blockList
-  );
-
-  batchFile = pkgs.writeText "tc-flower.batch" (batchContent + "\n");
-
-  qdiscSetupLines = lib.mapAttrsToList (
-    iface: b:
-    let
-      args = lib.concatStringsSep " " (
-        (lib.optional (b.ingress != null) "ingress_block ${toString b.ingress}")
-        ++ (lib.optional (b.egress != null) "egress_block ${toString b.egress}")
-      );
-      checks = lib.concatStringsSep " && " (
-        [ ''[[ "$cur" == *"clsact"* ]]'' ]
-        ++ (lib.optional (b.ingress != null) ''[[ "$cur" == *"ingress_block ${toString b.ingress}"* ]]'')
-        ++ (lib.optional (b.egress != null) ''[[ "$cur" == *"egress_block ${toString b.egress}"* ]]'')
-      );
-    in
-    ''
-      cur=$(tc qdisc show dev ${lib.escapeShellArg iface} clsact 2>/dev/null || true)
-      if ! { ${checks}; }; then
-        tc qdisc del dev ${lib.escapeShellArg iface} clsact 2>/dev/null || true
-        tc qdisc add dev ${lib.escapeShellArg iface} ${args} clsact
-      fi
-    ''
-  ) ifaceBlocks;
-
-  flushBlockLines = map (id: "tc filter del block ${toString id} 2>/dev/null || true") blockIds;
-
-  applyScript = pkgs.writeShellApplication {
-    name = "tc-flower-apply";
-    runtimeInputs = [ pkgs.iproute2 ];
-    text = ''
-      ${lib.concatStringsSep "\n" qdiscSetupLines}
-      ${lib.concatStringsSep "\n" flushBlockLines}
-      ${lib.optionalString (batchContent != "") "tc -batch ${batchFile}"}
-    '';
-  };
-
-  stopScript = pkgs.writeShellApplication {
-    name = "tc-flower-stop";
-    runtimeInputs = [ pkgs.iproute2 ];
-    text = lib.concatStringsSep "\n" (
-      if flushBlockLines != [ ] then flushBlockLines else [ ":" ]
-    );
-  };
-
-  ruleMeta = lib.mapAttrs' (
+  compiledBlocks = lib.mapAttrs' (
     blockName: block:
     lib.nameValuePair (toString block.id) {
+      id = block.id;
       name = blockName;
-      rules = builtins.listToAttrs (
-        lib.imap0 (
-          idx: rule:
-          let
-            pref = if rule.pref != null then rule.pref else 100 + idx * 10;
-          in
-          {
-            name = toString pref;
-            value = {
-              name = if rule.name != null then rule.name else "pref-${toString pref}";
-            };
-          }
-        ) block.rules
-      );
+      direction = block.direction;
+      interfaces = block.interfaces;
+      rules = lib.imap0 (idx: rule: compileRule block.id idx rule) block.rules;
     }
   ) cfg.blocks;
 
-  ruleMetaFile = pkgs.writeText "tc-flower-meta.json" (builtins.toJSON ruleMeta);
+  desiredConfig = {
+    interfaces = lib.mapAttrs (_: b: { inherit (b) ingress egress; }) ifaceBlocks;
+    blocks = compiledBlocks;
+  };
 
-  metricsScript = pkgs.writers.writePython3 "tc-flower-metrics" { flakeIgnore = [ "E501" ]; } ''
-    import json
-    import os
-    import pathlib
-    import subprocess
+  desiredConfigFile = pkgs.writeText "tc-flower-config.json" (builtins.toJSON desiredConfig);
 
-    META_PATH = pathlib.Path(${builtins.toJSON "${ruleMetaFile}"})
-    OUT_DIR = pathlib.Path(${builtins.toJSON cfg.metrics.textfileDir})
-    OUT_PATH = OUT_DIR / "tc-flower.prom"
-    TC_BIN = ${builtins.toJSON "${pkgs.iproute2}/bin/tc"}
+  compiledBlockList = lib.attrValues compiledBlocks;
 
+  allSlotsUnique = lib.all (
+    b:
+    let
+      slots = map (r: "${toString r.chain}:${toString r.pref}") b.rules;
+    in
+    builtins.length (lib.unique slots) == builtins.length slots
+  ) compiledBlockList;
 
-    def esc(val):
-        return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+  allNamesUnique = lib.all (
+    b:
+    let
+      names = map (r: "${toString r.chain}:${r.name}") b.rules;
+    in
+    builtins.length (lib.unique names) == builtins.length names
+  ) compiledBlockList;
 
+  noTokenNewlines = lib.all (
+    b: lib.all (r: lib.all (tok: !(lib.hasInfix "\n" tok)) r.tokens) b.rules
+  ) compiledBlockList;
 
-    def fmt_labels(labels):
-        return ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
+  validInterval =
+    let
+      m = builtins.match "([0-9]+(\\.[0-9]+)?)(ms|s|m|h)?" cfg.metrics.interval;
+    in
+    m != null && builtins.match "0+(\\.0+)?" (builtins.elemAt m 0) == null;
 
-
-    def main():
-        meta = json.loads(META_PATH.read_text())
-        packets_lines = []
-        bytes_lines = []
-        drops_lines = []
-        overlimits_lines = []
-        in_hw_lines = []
-
-        for block_id, bmeta in sorted(meta.items(), key=lambda kv: int(kv[0])):
-            proc = subprocess.run(
-                [TC_BIN, "-j", "-s", "filter", "show", "block", block_id],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
-                continue
-            entries = json.loads(proc.stdout)
-            for entry in entries:
-                opts = entry.get("options") or {}
-                if "handle" not in opts:
-                    continue
-                pref = str(entry.get("pref", ""))
-                proto = str(entry.get("protocol", ""))
-                rmeta = bmeta["rules"].get(pref, {})
-                rule_name = rmeta.get("name", f"pref-{pref}")
-                in_hw = 1 if opts.get("in_hw") else 0
-
-                actions = opts.get("actions") or []
-                stats = actions[0].get("stats", {}) if actions else {}
-                pkts = int(stats.get("packets", 0))
-                byt = int(stats.get("bytes", 0))
-                drops = int(stats.get("drops", 0))
-                overlimits = int(stats.get("overlimits", 0))
-
-                lbl = fmt_labels(
-                    {
-                        "block": bmeta["name"],
-                        "block_id": block_id,
-                        "pref": pref,
-                        "protocol": proto,
-                        "rule": rule_name,
-                    }
-                )
-                packets_lines.append(f"tc_flower_rule_packets_total{{{lbl}}} {pkts}")
-                bytes_lines.append(f"tc_flower_rule_bytes_total{{{lbl}}} {byt}")
-                drops_lines.append(f"tc_flower_rule_drops_total{{{lbl}}} {drops}")
-                overlimits_lines.append(
-                    f"tc_flower_rule_overlimits_total{{{lbl}}} {overlimits}"
-                )
-                in_hw_lines.append(f"tc_flower_rule_in_hw{{{lbl}}} {in_hw}")
-
-        out = [
-            "# HELP tc_flower_rule_packets_total Packets matched by tc flower rule.",
-            "# TYPE tc_flower_rule_packets_total counter",
-            *packets_lines,
-            "# HELP tc_flower_rule_bytes_total Bytes matched by tc flower rule.",
-            "# TYPE tc_flower_rule_bytes_total counter",
-            *bytes_lines,
-            "# HELP tc_flower_rule_drops_total Packets dropped by tc flower rule.",
-            "# TYPE tc_flower_rule_drops_total counter",
-            *drops_lines,
-            "# HELP tc_flower_rule_overlimits_total Packets exceeding tc flower policer limit.",
-            "# TYPE tc_flower_rule_overlimits_total counter",
-            *overlimits_lines,
-            "# HELP tc_flower_rule_in_hw Whether the tc flower rule is offloaded to hardware (1 or 0).",
-            "# TYPE tc_flower_rule_in_hw gauge",
-            *in_hw_lines,
-            "",
-        ]
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = OUT_PATH.with_suffix(".prom.tmp")
-        tmp.write_text("\n".join(out))
-        os.replace(tmp, OUT_PATH)
-
-
-    if __name__ == "__main__":
-        main()
-  '';
+  includePrefFlag = lib.optionalString cfg.metrics.includePrefLabel " --include-pref-label";
 in
 {
   options.networking.tcFlower = {
     enable = lib.mkEnableOption "hardware-offloaded tc flower rules";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.callPackage ../pkgs/tc-flower-ctl { };
+      defaultText = lib.literalExpression "pkgs.callPackage ../pkgs/tc-flower-ctl { }";
+      description = "The `tc-flower-ctl` package used to reconcile rules and export metrics.";
+    };
+
+    waitTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 15;
+      description = "Seconds to wait for configured network interfaces to appear before failing apply.";
+    };
 
     blocks = lib.mkOption {
       type = lib.types.attrsOf blockSubmodule;
@@ -541,18 +442,59 @@ in
     };
 
     metrics = {
-      enable = lib.mkEnableOption "Prometheus textfile exporter for tc flower block counters";
+      enable = lib.mkEnableOption "Prometheus exporter for tc flower block counters";
+
+      mode = lib.mkOption {
+        type = lib.types.enum [
+          "textfile"
+          "http"
+        ];
+        default = "textfile";
+        description = ''
+          How metrics are exposed:
+          - `textfile`: persistent daemon writing `tc-flower.prom` atomically into `textfileDir` for `node_exporter`.
+          - `http`: persistent unprivileged HTTP server exposing `/metrics` directly on `listenAddress:port`.
+        '';
+      };
 
       textfileDir = lib.mkOption {
         type = lib.types.str;
         default = "/var/lib/prometheus-node-exporter-text-files";
-        description = "Directory scraped by node_exporter's textfile collector.";
+        description = "Directory scraped by node_exporter's textfile collector (used in `textfile` mode).";
       };
 
       interval = lib.mkOption {
         type = lib.types.str;
         default = "15s";
-        description = "Systemd timer interval for updating tc-flower.prom.";
+        description = "Refresh interval for updating `tc-flower.prom` in `textfile` mode (e.g. `15s`, `1m`).";
+      };
+
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = "Bind address for the HTTP `/metrics` server (used in `http` mode).";
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 9942;
+        description = "TCP port for the HTTP `/metrics` server (used in `http` mode).";
+      };
+
+      openFirewall = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Open `metrics.port` in the NixOS firewall (only applies in `http` mode).";
+      };
+
+      includePrefLabel = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Include the `pref` label on counter and `in_hw` metrics. Disabled by default so inserting
+          a rule does not shift auto-assigned priorities and fracture Prometheus time series
+          (`tc_flower_rule_info` always carries `pref`).
+        '';
       };
     };
   };
@@ -564,12 +506,36 @@ in
         message = "networking.tcFlower.blocks: duplicate TC block IDs";
       }
       {
+        assertion = lib.all (b: b.interfaces != [ ]) blockList;
+        message = "networking.tcFlower.blocks: every block must bind at least one interface";
+      }
+      {
         assertion = lib.all (b: b.ingressCount <= 1 && b.egressCount <= 1) (lib.attrValues ifaceBlocks);
         message = "networking.tcFlower.blocks: an interface can belong to at most one ingress block and one egress block";
       }
       {
         assertion = lib.all (b: lib.all (r: !(r.skipSw && r.skipHw)) b.rules) blockList;
         message = "networking.tcFlower: a rule cannot set both skipSw and skipHw";
+      }
+      {
+        assertion = lib.all (b: lib.all (r: renderAction r.action != [ ]) b.rules) blockList;
+        message = "networking.tcFlower: every rule must specify at least one action";
+      }
+      {
+        assertion = allSlotsUnique;
+        message = "networking.tcFlower: duplicate (chain, pref) within a block";
+      }
+      {
+        assertion = allNamesUnique;
+        message = "networking.tcFlower: duplicate rule name within a block and chain";
+      }
+      {
+        assertion = noTokenNewlines;
+        message = "networking.tcFlower: rule match/action tokens must not contain newlines";
+      }
+      {
+        assertion = !(cfg.metrics.enable && cfg.metrics.mode == "textfile") || validInterval;
+        message = "networking.tcFlower.metrics.interval: must be a positive duration like '15s' or '1m'";
       }
     ];
 
@@ -581,36 +547,67 @@ in
         "network.target"
       ];
       wantedBy = [ "multi-user.target" ];
-      restartTriggers = [
-        batchFile
-        applyScript
-      ];
+      reloadIfChanged = true;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${applyScript}/bin/tc-flower-apply";
-        ExecStop = "${stopScript}/bin/tc-flower-stop";
+        RuntimeDirectory = "tc-flower";
+        RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
+        ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} apply --wait-timeout ${toString cfg.waitTimeout}";
+        ExecReload = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} apply --wait-timeout ${toString cfg.waitTimeout}";
+        ExecStop = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} stop";
       };
     };
+
+    systemd.tmpfiles.rules = lib.mkIf (cfg.metrics.enable && cfg.metrics.mode == "textfile") [
+      "d ${cfg.metrics.textfileDir} 0755 root root -"
+    ];
 
     systemd.services.tc-flower-metrics = lib.mkIf cfg.metrics.enable {
-      description = "Export tc flower hardware rule counters for Prometheus node_exporter";
+      description = "Export tc flower hardware rule counters for Prometheus";
       after = [ "tc-flower.service" ];
+      wantedBy = [ "multi-user.target" ];
       serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${metricsScript}";
-      };
+        Type = "simple";
+        Restart = "on-failure";
+        RestartSec = "5s";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        CapabilityBoundingSet = "";
+        MemoryMax = "128M";
+      }
+      // (
+        if cfg.metrics.mode == "http" then
+          {
+            DynamicUser = true;
+            RestrictAddressFamilies = [
+              "AF_INET"
+              "AF_INET6"
+              "AF_NETLINK"
+              "AF_UNIX"
+            ];
+            ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} export-http --listen-address ${lib.escapeShellArg cfg.metrics.listenAddress} --port ${toString cfg.metrics.port}${includePrefFlag}";
+          }
+        else
+          {
+            ReadWritePaths = [ cfg.metrics.textfileDir ];
+            RestrictAddressFamilies = [
+              "AF_NETLINK"
+              "AF_UNIX"
+            ];
+            ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} export-textfile --out ${lib.escapeShellArg "${cfg.metrics.textfileDir}/tc-flower.prom"} --interval ${lib.escapeShellArg cfg.metrics.interval}${includePrefFlag}";
+          }
+      );
     };
 
-    systemd.timers.tc-flower-metrics = lib.mkIf cfg.metrics.enable {
-      description = "Periodically export tc flower hardware rule counters";
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "15s";
-        OnUnitActiveSec = cfg.metrics.interval;
-        AccuracySec = "1s";
-        Unit = "tc-flower-metrics.service";
-      };
-    };
+    networking.firewall.allowedTCPPorts = lib.mkIf (
+      cfg.metrics.enable && cfg.metrics.mode == "http" && cfg.metrics.openFirewall
+    ) [ cfg.metrics.port ];
   };
 }
