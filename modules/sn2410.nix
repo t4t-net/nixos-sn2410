@@ -7,6 +7,8 @@
 let
   cfg = config.hardware.mellanox.sn2410;
 
+  safeAttrName = name: builtins.match "[A-Za-z0-9_.-]+" name != null;
+
   fancontrolScript = pkgs.writeShellApplication {
     name = "sn2410-fancontrol";
     runtimeInputs = [
@@ -15,15 +17,31 @@ let
       pkgs.lm_sensors
     ];
     text = ''
+      hwmon_name=${lib.escapeShellArg cfg.fancontrol.hwmonName}
+      pwm_attr=${lib.escapeShellArg cfg.fancontrol.pwm}
+      temp_attr=${lib.escapeShellArg cfg.fancontrol.tempInput}
       deadline=$((SECONDS + ${toString cfg.fancontrol.waitTimeout}))
+
+      # lm_sensors' fancontrol refuses to start if /run/fancontrol.pid is left behind
+      # after SIGKILL/OOM. Clean up a stale pidfile if its PID is no longer fancontrol.
+      pidfile="/run/fancontrol.pid"
+      if [ -f "$pidfile" ]; then
+        old_pid=$(tr -dc '0-9' < "$pidfile" || true)
+        if [ -z "$old_pid" ] \
+          || ! kill -0 "$old_pid" 2>/dev/null \
+          || ! tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -q "fancontrol"; then
+          rm -f "$pidfile"
+        fi
+      fi
+
       hwmon=""
       while true; do
         for dir in /sys/class/hwmon/hwmon*; do
           [ -d "$dir" ] || continue
           if [ -r "$dir/name" ] \
-            && [ "$(cat "$dir/name")" = ${lib.escapeShellArg cfg.fancontrol.hwmonName} ] \
-            && [ -e "$dir/${cfg.fancontrol.pwm}" ] \
-            && [ -r "$dir/${cfg.fancontrol.tempInput}" ]; then
+            && [ "$(cat "$dir/name")" = "$hwmon_name" ] \
+            && [ -w "$dir/$pwm_attr" ] \
+            && [ -r "$dir/$temp_attr" ]; then
             hwmon=$(basename "$dir")
             break
           fi
@@ -32,28 +50,33 @@ let
           break
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-          echo "sn2410-fancontrol: timed out waiting for hwmon ${lib.escapeShellArg cfg.fancontrol.hwmonName} with ${cfg.fancontrol.pwm} and ${cfg.fancontrol.tempInput}" >&2
+          echo "sn2410-fancontrol: timed out waiting for hwmon '$hwmon_name' with writable $pwm_attr and readable $temp_attr" >&2
           exit 1
         fi
         sleep 0.5
       done
 
-      devpath=$(readlink -f "/sys/class/hwmon/$hwmon/device" | sed 's|^/sys/||')
+      devpath=""
+      if [ -h "/sys/class/hwmon/$hwmon/device" ]; then
+        devpath=$(readlink -f "/sys/class/hwmon/$hwmon/device" | sed 's|^/sys/||')
+      fi
       devname=$(tr ' \t=' '___' < "/sys/class/hwmon/$hwmon/name")
       conf="/run/sn2410-fancontrol/fancontrol.conf"
 
-      cat > "$conf" <<EOF
-      INTERVAL=${toString cfg.fancontrol.interval}
-      DEVPATH=$hwmon=$devpath
-      DEVNAME=$hwmon=$devname
-      FCTEMPS=$hwmon/${cfg.fancontrol.pwm}=$hwmon/${cfg.fancontrol.tempInput}
-      FCFANS= $hwmon/${cfg.fancontrol.pwm}=
-      MINTEMP=$hwmon/${cfg.fancontrol.pwm}=${toString cfg.fancontrol.minTemp}
-      MAXTEMP=$hwmon/${cfg.fancontrol.pwm}=${toString cfg.fancontrol.maxTemp}
-      MINSTART=$hwmon/${cfg.fancontrol.pwm}=${toString cfg.fancontrol.minStart}
-      MINSTOP=$hwmon/${cfg.fancontrol.pwm}=${toString cfg.fancontrol.minStop}
-      MINPWM=$hwmon/${cfg.fancontrol.pwm}=${toString cfg.fancontrol.minPwm}
-      EOF
+      {
+        echo "INTERVAL=${toString cfg.fancontrol.interval}"
+        if [ -n "$devpath" ]; then
+          echo "DEVPATH=$hwmon=$devpath"
+        fi
+        echo "DEVNAME=$hwmon=$devname"
+        echo "FCTEMPS=$hwmon/$pwm_attr=$hwmon/$temp_attr"
+        echo "FCFANS=$hwmon/$pwm_attr="
+        echo "MINTEMP=$hwmon/$pwm_attr=${toString cfg.fancontrol.minTemp}"
+        echo "MAXTEMP=$hwmon/$pwm_attr=${toString cfg.fancontrol.maxTemp}"
+        echo "MINSTART=$hwmon/$pwm_attr=${toString cfg.fancontrol.minStart}"
+        echo "MINSTOP=$hwmon/$pwm_attr=${toString cfg.fancontrol.minStop}"
+        echo "MINPWM=$hwmon/$pwm_attr=${toString cfg.fancontrol.minPwm}"
+      } > "$conf"
 
       exec fancontrol "$conf"
     '';
@@ -67,27 +90,32 @@ let
       pkgs.jq
     ];
     text = ''
-      dev=${lib.escapeShellArg (if cfg.cpuTrapPolicer.device != null then cfg.cpuTrapPolicer.device else "")}
+      explicit_dev=${lib.escapeShellArg (if cfg.cpuTrapPolicer.device != null then cfg.cpuTrapPolicer.device else "")}
+      policer_id=${toString cfg.cpuTrapPolicer.policerId}
       deadline=$((SECONDS + ${toString cfg.cpuTrapPolicer.waitTimeout}))
 
-      if [ -z "$dev" ]; then
-        while true; do
+      dev="$explicit_dev"
+      while true; do
+        if [ -z "$explicit_dev" ]; then
           dev=$(devlink -j dev info 2>/dev/null \
-            | jq -r '.info // {} | to_entries[] | select(.value.driver == "mlxsw_spectrum") | .key' \
-            | head -n1 || true)
-          if [ -n "$dev" ]; then
-            break
+            | jq -r '[.info // {} | to_entries[] | select(.value.driver == "mlxsw_spectrum") | .key] | first // empty' || true)
+        fi
+        if [ -n "$dev" ] && devlink trap policer show "$dev" policer "$policer_id" >/dev/null 2>&1; then
+          break
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+          if [ -n "$explicit_dev" ]; then
+            echo "sn2410-devlink-policer: timed out waiting for devlink device '$explicit_dev' policer $policer_id" >&2
+          else
+            echo "sn2410-devlink-policer: timed out waiting for mlxsw_spectrum devlink device policer $policer_id" >&2
           fi
-          if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "sn2410-devlink-policer: timed out waiting for mlxsw_spectrum devlink device" >&2
-            exit 1
-          fi
-          sleep 0.5
-        done
-      fi
+          exit 1
+        fi
+        sleep 0.5
+      done
 
       exec devlink trap policer set "$dev" \
-        policer ${toString cfg.cpuTrapPolicer.policerId} \
+        policer "$policer_id" \
         rate ${toString cfg.cpuTrapPolicer.rate} \
         burst ${toString cfg.cpuTrapPolicer.burst}
     '';
@@ -106,7 +134,7 @@ in
         description = "Raise the mlxsw devlink trap policer rate for switch-port traffic destined to the host CPU.";
       };
       device = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         example = "pci/0000:03:00.0";
         description = "Explicit devlink device handle. When null, auto-detects the `mlxsw_spectrum` device via `devlink -j dev info`.";
@@ -128,8 +156,8 @@ in
       };
       waitTimeout = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 15;
-        description = "Seconds to wait for the `mlxsw_spectrum` devlink device to appear at boot.";
+        default = 30;
+        description = "Seconds to wait for the `mlxsw_spectrum` devlink device and trap policer to appear at boot.";
       };
     };
 
@@ -140,17 +168,17 @@ in
         description = "Run `fancontrol` against the dynamically discovered `mlxsw` hwmon device.";
       };
       hwmonName = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "mlxsw";
         description = "Expected `/sys/class/hwmon/hwmon*/name` value for the switch ASIC hwmon.";
       };
       pwm = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "pwm1";
         description = "PWM control attribute name under the discovered hwmon directory.";
       };
       tempInput = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "temp1_input";
         description = "Temperature sensor attribute name under the discovered hwmon directory.";
       };
@@ -177,16 +205,16 @@ in
       minStop = lib.mkOption {
         type = lib.types.ints.between 0 255;
         default = 50;
-        description = "Minimum PWM value below which fans stop.";
+        description = "Minimum PWM value below which fans stop (must satisfy `minPwm <= minStop < 255`).";
       };
       minPwm = lib.mkOption {
         type = lib.types.ints.between 0 255;
         default = 0;
-        description = "PWM floor below `minTemp`.";
+        description = "PWM floor below `minTemp` (must satisfy `minPwm <= minStop < 255`).";
       };
       waitTimeout = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 15;
+        default = 30;
         description = "Seconds to wait for the `mlxsw` hwmon device to appear at boot.";
       };
     };
@@ -207,6 +235,20 @@ in
       {
         assertion = !cfg.fancontrol.enable || cfg.fancontrol.minTemp < cfg.fancontrol.maxTemp;
         message = "hardware.mellanox.sn2410.fancontrol: minTemp must be strictly less than maxTemp";
+      }
+      {
+        assertion = !cfg.fancontrol.enable || cfg.fancontrol.minPwm <= cfg.fancontrol.minStop;
+        message = "hardware.mellanox.sn2410.fancontrol: minPwm must be <= minStop";
+      }
+      {
+        assertion = !cfg.fancontrol.enable || (cfg.fancontrol.minStop < 255 && cfg.fancontrol.minPwm < 255);
+        message = "hardware.mellanox.sn2410.fancontrol: minStop and minPwm must be < 255";
+      }
+      {
+        assertion =
+          !cfg.fancontrol.enable
+          || (safeAttrName cfg.fancontrol.pwm && safeAttrName cfg.fancontrol.tempInput);
+        message = "hardware.mellanox.sn2410.fancontrol: pwm and tempInput must be plain sysfs attribute names ([A-Za-z0-9_.-]+)";
       }
     ];
 

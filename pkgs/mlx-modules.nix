@@ -17,6 +17,7 @@ let
   allDrivers = drivers ++ extraDrivers;
   moduleNames = map (p: lib.removeSuffix ".c" (baseNameOf p)) allDrivers;
 in
+assert lib.assertMsg (allDrivers != [ ]) "mlx-modules: drivers list must not be empty";
 stdenv.mkDerivation {
   pname = "mlx-modules";
   version = kernel.version;

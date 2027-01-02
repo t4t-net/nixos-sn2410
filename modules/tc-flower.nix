@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
@@ -12,57 +13,57 @@ let
       vlanId = lib.mkOption {
         type = lib.types.nullOr (lib.types.ints.between 0 4095);
         default = null;
-        description = "802.1Q VLAN ID (`vlan_id`, 0-4095).";
+        description = "802.1Q VLAN ID (`vlan_id`, 0-4095). Requires `protocol = \"802.1q\"` or `\"802.1ad\"`.";
       };
       vlanEthtype = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
-        description = "Inner EtherType for 802.1Q frames (`vlan_ethtype`, e.g. `ipv4`, `ipv6`).";
+        description = "Inner EtherType for 802.1Q frames (`vlan_ethtype`, e.g. `ipv4`, `ipv6`). Requires `protocol = \"802.1q\"` or `\"802.1ad\"`.";
       };
       srcMac = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "Source MAC address (`src_mac`).";
       };
       dstMac = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "Destination MAC address (`dst_mac`).";
       };
       ipProto = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "IP protocol (`ip_proto`, e.g. `tcp`, `udp`, `icmp`, `icmpv6`).";
       };
       srcIp = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "Source IP address or CIDR prefix (`src_ip`).";
       };
       dstIp = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "Destination IP address or CIDR prefix (`dst_ip`).";
       };
       srcPort = lib.mkOption {
-        type = lib.types.nullOr (lib.types.either lib.types.port lib.types.str);
+        type = lib.types.nullOr (lib.types.either lib.types.port lib.types.nonEmptyStr);
         default = null;
-        description = "Source L4 port or range (`src_port`, e.g. `443` or `1024-65535`).";
+        description = "Source L4 port or range (`src_port`, e.g. `443` or `1024-65535`). Requires `ipProto`.";
       };
       dstPort = lib.mkOption {
-        type = lib.types.nullOr (lib.types.either lib.types.port lib.types.str);
+        type = lib.types.nullOr (lib.types.either lib.types.port lib.types.nonEmptyStr);
         default = null;
-        description = "Destination L4 port or range (`dst_port`, e.g. `9100` or `8000-8080`).";
+        description = "Destination L4 port or range (`dst_port`, e.g. `9100` or `8000-8080`). Requires `ipProto`.";
       };
       tcpFlags = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
-        description = "TCP flags mask (`tcp_flags`, e.g. `syn/syn` or `0x02/0x12`).";
+        description = "TCP flags mask (`tcp_flags`, e.g. `syn/syn` or `0x02/0x12`). Requires `ipProto = \"tcp\"`.";
       };
       extra = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
+        type = lib.types.listOf lib.types.nonEmptyStr;
         default = [ ];
-        description = "Additional raw `tc flower` match tokens appended after structured matchers.";
+        description = "Additional raw `tc flower` match tokens (one argv token per list element, no embedded whitespace).";
       };
     };
   };
@@ -74,15 +75,15 @@ let
           lib.types.submodule {
             options = {
               rate = lib.mkOption {
-                type = lib.types.str;
+                type = lib.types.nonEmptyStr;
                 description = "Policer rate (e.g. `100mbit`, `1gbit`).";
               };
               burst = lib.mkOption {
-                type = lib.types.str;
+                type = lib.types.nonEmptyStr;
                 description = "Policer burst size (e.g. `1m`, `256k`).";
               };
               conformExceed = lib.mkOption {
-                type = lib.types.str;
+                type = lib.types.nonEmptyStr;
                 default = "drop/ok";
                 description = "Action on exceed/conform (`conform-exceed`, e.g. `drop/ok` or `drop/pipe`).";
               };
@@ -113,7 +114,7 @@ let
                 description = "Mirred mode (`mirror` for SPAN, `redirect` to steer).";
               };
               dev = lib.mkOption {
-                type = lib.types.str;
+                type = lib.types.nonEmptyStr;
                 description = "Target interface name (e.g. `swp48`).";
               };
             };
@@ -123,7 +124,7 @@ let
         description = "Hardware packet mirror (SPAN) or redirect action.";
       };
       gotoChain = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.unsigned;
+        type = lib.types.nullOr (lib.types.ints.between 0 4294967295);
         default = null;
         description = "Jump to another TC chain (`goto chain <N>`).";
       };
@@ -140,9 +141,9 @@ let
         description = "Optional terminal verdict action appended after other actions.";
       };
       extra = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
+        type = lib.types.listOf lib.types.nonEmptyStr;
         default = [ ];
-        description = "Additional raw `tc` action tokens (without leading `action`).";
+        description = "Additional raw `tc` action tokens (without leading `action`; one argv token per list element).";
       };
     };
   };
@@ -150,22 +151,22 @@ let
   ruleSubmodule = lib.types.submodule {
     options = {
       name = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
         description = "Optional human-readable rule label for Prometheus metrics (must be unique per block and chain).";
       };
       protocol = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "ip";
-        description = "EtherType / protocol (`ip`, `ipv6`, `802.1q`, `arp`, `all`).";
+        description = "EtherType / protocol (`ip`, `ipv6`, `802.1q`, `802.1ad`, `arp`, `all`).";
       };
       pref = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.positive;
+        type = lib.types.nullOr (lib.types.ints.between 1 65535);
         default = null;
-        description = "Rule priority (`pref`). Defaults to `100 + index * 10` in list order.";
+        description = "Rule priority (`pref`, 1-65535). Defaults to `100 + index * 10` in list order.";
       };
       chain = lib.mkOption {
-        type = lib.types.nullOr lib.types.ints.unsigned;
+        type = lib.types.nullOr (lib.types.ints.between 0 4294967295);
         default = null;
         description = "Optional TC chain number (defaults to chain 0).";
       };
@@ -199,7 +200,7 @@ let
   blockSubmodule = lib.types.submodule {
     options = {
       id = lib.mkOption {
-        type = lib.types.ints.positive;
+        type = lib.types.ints.between 1 4294967295;
         description = "Numeric TC block ID shared across `interfaces` (maps to a single TCAM region on mlxsw).";
       };
       direction = lib.mkOption {
@@ -211,7 +212,7 @@ let
         description = "Whether this block attaches as `ingress_block` or `egress_block` on `clsact`.";
       };
       interfaces = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
+        type = lib.types.listOf lib.types.nonEmptyStr;
         description = "Interfaces to bind to this shared TC block (e.g. `[ \"swp1\" \"swp2\" ]`).";
       };
       rules = lib.mkOption {
@@ -390,6 +391,10 @@ let
 
   compiledBlockList = lib.attrValues compiledBlocks;
 
+  allPrefsInRange = lib.all (
+    b: lib.all (r: r.pref >= 1 && r.pref <= 65535) b.rules
+  ) compiledBlockList;
+
   allSlotsUnique = lib.all (
     b:
     let
@@ -406,17 +411,57 @@ let
     builtins.length (lib.unique names) == builtins.length names
   ) compiledBlockList;
 
-  noTokenNewlines = lib.all (
-    b: lib.all (r: lib.all (tok: !(lib.hasInfix "\n" tok)) r.tokens) b.rules
+  noTokenWhitespace = lib.all (
+    b:
+    lib.all (
+      r: lib.all (tok: tok != "" && builtins.match ".*[[:space:]].*" tok == null) r.tokens
+    ) b.rules
   ) compiledBlockList;
+
+  allVlanMatchesValid = lib.all (
+    b:
+    lib.all (
+      r:
+      (r.match.vlanId == null && r.match.vlanEthtype == null)
+      || builtins.elem (lib.toLower r.protocol) [
+        "802.1q"
+        "802.1ad"
+      ]
+    ) b.rules
+  ) blockList;
+
+  allPortMatchesValid = lib.all (
+    b:
+    lib.all (
+      r: (r.match.srcPort == null && r.match.dstPort == null) || r.match.ipProto != null
+    ) b.rules
+  ) blockList;
+
+  allTcpFlagsValid = lib.all (
+    b:
+    lib.all (
+      r: r.match.tcpFlags == null || (r.match.ipProto != null && lib.toLower r.match.ipProto == "tcp")
+    ) b.rules
+  ) blockList;
 
   validInterval =
     let
       m = builtins.match "([0-9]+(\\.[0-9]+)?)(ms|s|m|h)?" cfg.metrics.interval;
+      scale = {
+        ms = 0.001;
+        s = 1.0;
+        m = 60.0;
+        h = 3600.0;
+      };
+      numStr = builtins.elemAt m 0;
+      unit = if builtins.elemAt m 2 == null then "s" else builtins.elemAt m 2;
+      secs = (builtins.fromJSON numStr) * scale.${unit};
     in
-    m != null && builtins.match "0+(\\.0+)?" (builtins.elemAt m 0) == null;
+    m != null && secs >= 0.1;
 
-  includePrefFlag = lib.optionalString cfg.metrics.includePrefLabel " --include-pref-label";
+  ctlBin = "${cfg.package}/bin/tc-flower-ctl";
+  promFile = "${cfg.metrics.textfileDir}/tc-flower.prom";
+  includePrefArgs = lib.optional cfg.metrics.includePrefLabel "--include-pref-label";
 in
 {
   options.networking.tcFlower = {
@@ -458,19 +503,19 @@ in
       };
 
       textfileDir = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "/var/lib/prometheus-node-exporter-text-files";
-        description = "Directory scraped by node_exporter's textfile collector (used in `textfile` mode).";
+        description = "Directory scraped by node_exporter's textfile collector (used in `textfile` mode; must be writable by root without CAP_DAC_OVERRIDE).";
       };
 
       interval = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "15s";
-        description = "Refresh interval for updating `tc-flower.prom` in `textfile` mode (e.g. `15s`, `1m`).";
+        description = "Refresh interval for updating `tc-flower.prom` in `textfile` mode (minimum `100ms`, e.g. `15s`, `1m`).";
       };
 
       listenAddress = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nonEmptyStr;
         default = "127.0.0.1";
         description = "Bind address for the HTTP `/metrics` server (used in `http` mode).";
       };
@@ -522,6 +567,10 @@ in
         message = "networking.tcFlower: every rule must specify at least one action";
       }
       {
+        assertion = allPrefsInRange;
+        message = "networking.tcFlower: effective rule pref must be in 1..65535";
+      }
+      {
         assertion = allSlotsUnique;
         message = "networking.tcFlower: duplicate (chain, pref) within a block";
       }
@@ -530,12 +579,24 @@ in
         message = "networking.tcFlower: duplicate rule name within a block and chain";
       }
       {
-        assertion = noTokenNewlines;
-        message = "networking.tcFlower: rule match/action tokens must not contain newlines";
+        assertion = noTokenWhitespace;
+        message = "networking.tcFlower: rule match/action tokens must be non-empty and contain no whitespace (pass one argv token per list element)";
+      }
+      {
+        assertion = allVlanMatchesValid;
+        message = "networking.tcFlower: match.vlanId and match.vlanEthtype require protocol \"802.1q\" or \"802.1ad\"";
+      }
+      {
+        assertion = allPortMatchesValid;
+        message = "networking.tcFlower: match.srcPort and match.dstPort require match.ipProto";
+      }
+      {
+        assertion = allTcpFlagsValid;
+        message = "networking.tcFlower: match.tcpFlags requires match.ipProto = \"tcp\"";
       }
       {
         assertion = !(cfg.metrics.enable && cfg.metrics.mode == "textfile") || validInterval;
-        message = "networking.tcFlower.metrics.interval: must be a positive duration like '15s' or '1m'";
+        message = "networking.tcFlower.metrics.interval: must be a duration of at least 100ms (e.g. '15s' or '1m')";
       }
     ];
 
@@ -554,9 +615,28 @@ in
         RuntimeDirectory = "tc-flower";
         RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";
-        ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} apply --wait-timeout ${toString cfg.waitTimeout}";
-        ExecReload = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} apply --wait-timeout ${toString cfg.waitTimeout}";
-        ExecStop = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} stop";
+        ExecStart = utils.escapeSystemdExecArgs [
+          ctlBin
+          "--config"
+          desiredConfigFile
+          "apply"
+          "--wait-timeout"
+          (toString cfg.waitTimeout)
+        ];
+        ExecReload = utils.escapeSystemdExecArgs [
+          ctlBin
+          "--config"
+          desiredConfigFile
+          "apply"
+          "--wait-timeout"
+          (toString cfg.waitTimeout)
+        ];
+        ExecStop = utils.escapeSystemdExecArgs [
+          ctlBin
+          "--config"
+          desiredConfigFile
+          "stop"
+        ];
       };
     };
 
@@ -592,7 +672,19 @@ in
               "AF_NETLINK"
               "AF_UNIX"
             ];
-            ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} export-http --listen-address ${lib.escapeShellArg cfg.metrics.listenAddress} --port ${toString cfg.metrics.port}${includePrefFlag}";
+            ExecStart = utils.escapeSystemdExecArgs (
+              [
+                ctlBin
+                "--config"
+                desiredConfigFile
+                "export-http"
+                "--listen-address"
+                cfg.metrics.listenAddress
+                "--port"
+                (toString cfg.metrics.port)
+              ]
+              ++ includePrefArgs
+            );
           }
         else
           {
@@ -601,7 +693,26 @@ in
               "AF_NETLINK"
               "AF_UNIX"
             ];
-            ExecStart = "${cfg.package}/bin/tc-flower-ctl --config ${desiredConfigFile} export-textfile --out ${lib.escapeShellArg "${cfg.metrics.textfileDir}/tc-flower.prom"} --interval ${lib.escapeShellArg cfg.metrics.interval}${includePrefFlag}";
+            ExecStart = utils.escapeSystemdExecArgs (
+              [
+                ctlBin
+                "--config"
+                desiredConfigFile
+                "export-textfile"
+                "--out"
+                promFile
+                "--interval"
+                cfg.metrics.interval
+              ]
+              ++ includePrefArgs
+            );
+            ExecStopPost =
+              "-"
+              + utils.escapeSystemdExecArgs [
+                "${pkgs.coreutils}/bin/rm"
+                "-f"
+                promFile
+              ];
           }
       );
     };

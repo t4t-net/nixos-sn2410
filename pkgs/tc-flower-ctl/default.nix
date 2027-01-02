@@ -28,8 +28,8 @@ stdenvNoCC.mkDerivation {
     cp -r tc_flower_ctl "$out/lib/tc-flower-ctl/"
     makeWrapper "${python3}/bin/python3" "$out/bin/tc-flower-ctl" \
       --set PYTHONPATH "$out/lib/tc-flower-ctl" \
-      --suffix PATH : "${lib.makeBinPath [ iproute2 ]}" \
-      --add-flags "-m tc_flower_ctl.cli"
+      --prefix PATH : "${lib.makeBinPath [ iproute2 ]}" \
+      --add-flags "-s -m tc_flower_ctl.cli"
     runHook postInstall
   '';
 
